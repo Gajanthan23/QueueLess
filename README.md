@@ -1,5 +1,7 @@
 # QueueLess – Smart Virtual Queue Management System
 
+[![QueueLess CI](https://github.com/Gajanthan23/QueueLess/actions/workflows/ci.yml/badge.svg)](https://github.com/Gajanthan23/QueueLess/actions/workflows/ci.yml)
+
 ## Project Overview
 
 Traditional physical queues in service centers, banks, clinics, and public offices often lead to crowded waiting areas, long waiting times, uncertainty about service progress, and poor customer experience. Customers must physically stand in line or remain in a waiting room without accurate visibility into their queue position or estimated wait time.
