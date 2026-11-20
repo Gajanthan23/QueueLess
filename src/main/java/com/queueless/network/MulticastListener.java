@@ -227,6 +227,10 @@ public class MulticastListener implements AutoCloseable {
         // Create socket bound to the multicast port
         this.socket = new MulticastSocket(null);
         this.socket.setReuseAddress(true);
+        try {
+            this.socket.setLoopbackMode(false); // false enables local loopback
+        } catch (SocketException ignored) {
+        }
         this.socket.bind(new InetSocketAddress(config.getPort()));
 
         // Resolve suitable network interface to join multicast group
@@ -352,13 +356,34 @@ public class MulticastListener implements AutoCloseable {
         return false;
     }
 
+    private static boolean hasNonLinkLocalIPv4Address(NetworkInterface iface) {
+        if (iface == null) return false;
+        Enumeration<InetAddress> addrs = iface.getInetAddresses();
+        while (addrs.hasMoreElements()) {
+            InetAddress addr = addrs.nextElement();
+            if (addr instanceof Inet4Address && !addr.isLinkLocalAddress() && !addr.isLoopbackAddress()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isVirtualInterface(NetworkInterface iface) {
+        if (iface == null) return false;
+        String name = (iface.getName() + " " + iface.getDisplayName()).toLowerCase();
+        return name.contains("virtual") || name.contains("host-only")
+                || name.contains("vmware") || name.contains("wsl") || name.contains("vethernet");
+    }
+
     /**
-     * Returns candidate multicast network interfaces that are up and have IPv4 configured.
+     * Returns candidate multicast network interfaces that are up and have IPv4 configured,
+     * prioritizing active physical network interfaces over virtual adapters and loopback.
      *
      * @return ordered list of candidate network interfaces
      */
     public static List<NetworkInterface> getCandidateMulticastInterfaces() {
-        List<NetworkInterface> nonLoopback = new ArrayList<>();
+        List<NetworkInterface> physicalReal = new ArrayList<>();
+        List<NetworkInterface> virtualOrLinkLocal = new ArrayList<>();
         List<NetworkInterface> loopback = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
@@ -367,10 +392,12 @@ public class MulticastListener implements AutoCloseable {
                     NetworkInterface iface = interfaces.nextElement();
                     try {
                         if (iface.isUp() && iface.supportsMulticast() && hasIPv4Address(iface)) {
-                            if (!iface.isLoopback()) {
-                                nonLoopback.add(iface);
-                            } else {
+                            if (iface.isLoopback()) {
                                 loopback.add(iface);
+                            } else if (isVirtualInterface(iface) || !hasNonLinkLocalIPv4Address(iface)) {
+                                virtualOrLinkLocal.add(iface);
+                            } else {
+                                physicalReal.add(iface);
                             }
                         }
                     } catch (SocketException ignored) {
@@ -379,8 +406,9 @@ public class MulticastListener implements AutoCloseable {
             }
         } catch (SocketException ignored) {
         }
-        List<NetworkInterface> all = new ArrayList<>(nonLoopback);
+        List<NetworkInterface> all = new ArrayList<>(physicalReal);
         all.addAll(loopback);
+        all.addAll(virtualOrLinkLocal);
         return all;
     }
 

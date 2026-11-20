@@ -72,6 +72,10 @@ public class MulticastPublisher implements AutoCloseable {
         MulticastSocket ms = new MulticastSocket();
         ms.setReuseAddress(true);
         try {
+            ms.setLoopbackMode(false); // false enables local loopback of multicast packets
+        } catch (SocketException ignored) {
+        }
+        try {
             ms.setTimeToLive(config.getTimeToLive());
         } catch (IOException ignored) {
         }

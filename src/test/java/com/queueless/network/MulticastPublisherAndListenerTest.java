@@ -143,4 +143,10 @@ class MulticastPublisherAndListenerTest {
 
         assertFalse(receivedAfterCancel.get(), "Cancelled subscriber should not receive announcements");
     }
+
+    @Test
+    @DisplayName("MulticastDemo runs and receives all announcements")
+    void shouldRunMulticastDemo() {
+        MulticastDemo.main(new String[0]);
+    }
 }
