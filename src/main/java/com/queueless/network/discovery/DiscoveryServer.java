@@ -5,7 +5,6 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
-import java.util.Objects;
 
 /**
  * Server-side UDP broadcast discovery listener for the QueueLess system.
@@ -90,6 +89,19 @@ public class DiscoveryServer implements Runnable, AutoCloseable {
     public synchronized void start() {
         if (running) {
             throw new IllegalStateException("DiscoveryServer is already running on UDP port " + getBoundPort());
+        }
+
+        // Guard against restart while a previous worker thread is still shutting down.
+        if (workerThread != null && workerThread.isAlive()) {
+            try {
+                workerThread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (workerThread.isAlive()) {
+                throw new IllegalStateException(
+                        "Cannot start DiscoveryServer: previous listener thread is still running");
+            }
         }
 
         try {
@@ -184,12 +196,20 @@ public class DiscoveryServer implements Runnable, AutoCloseable {
 
     @Override
     public void run() {
-        byte[] receiveBuffer = new byte[DiscoveryConfig.MAX_DATAGRAM_SIZE];
+        // Allocate buffer one byte larger than the protocol maximum so we can
+        // detect (and reject) oversized datagrams that were silently truncated.
+        byte[] receiveBuffer = new byte[DiscoveryConfig.MAX_DATAGRAM_SIZE + 1];
 
         while (running) {
             try {
                 DatagramPacket packet = new DatagramPacket(receiveBuffer, receiveBuffer.length);
                 socket.receive(packet);
+
+                // Reject packets that exceed the protocol maximum datagram size.
+                // A datagram filling the entire oversized buffer was likely truncated.
+                if (packet.getLength() > DiscoveryConfig.MAX_DATAGRAM_SIZE) {
+                    continue;
+                }
 
                 String message = new String(
                         packet.getData(),
@@ -217,8 +237,9 @@ public class DiscoveryServer implements Runnable, AutoCloseable {
                 socket.send(responsePacket);
 
             } catch (SocketException e) {
-                // Expected when socket is closed during stop()
-                if (!running || socket.isClosed()) {
+                // Expected when socket is closed during stop(); the volatile
+                // running flag is the canonical shutdown signal.
+                if (!running) {
                     break;
                 }
             } catch (IOException ignored) {

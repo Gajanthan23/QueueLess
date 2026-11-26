@@ -200,9 +200,9 @@ Centralizes all network constants, magic headers, validation, and payload genera
 * `PROTOCOL_VERSION`: `"1.0"`
 * `TYPE_REQUEST`: `"DISCOVERY_REQUEST"`
 * `TYPE_RESPONSE`: `"DISCOVERY_RESPONSE"`
-* `TOTAL_DISCOVERY_DEADLINE_MS`: `3000` (3.0 seconds total deadline)
+* `DEFAULT_TOTAL_TIMEOUT_MS`: `3000` (3.0 seconds total deadline)
 * `DEFAULT_MAX_ATTEMPTS`: `3` (Attempts must fit within total deadline: e.g., 1000ms each)
-* `MAX_PACKET_SIZE`: `512` bytes
+* `MAX_DATAGRAM_SIZE`: `512` bytes
 * Validation helpers:
   * `isValidRequest(String message)`: Validates protocol identifier, version, and request type.
   * `isValidPort(int port)`: Ensures port is in the valid TCP range `[1, 65535]`.
