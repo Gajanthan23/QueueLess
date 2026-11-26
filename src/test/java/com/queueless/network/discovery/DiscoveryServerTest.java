@@ -191,4 +191,80 @@ class DiscoveryServerTest {
         assertThrows(IllegalArgumentException.class, () -> new DiscoveryServer(8888, 0, "Test"));
         assertThrows(IllegalArgumentException.class, () -> new DiscoveryServer(8888, -10, "Test"));
     }
+
+    @Test
+    @DisplayName("Oversized UDP datagram is ignored without sending any response")
+    void shouldIgnoreOversizedDatagram() throws IOException {
+        server = new DiscoveryServer(0, 9090, "TestServer");
+        server.start();
+
+        int serverPort = server.getBoundPort();
+        InetAddress localhost = InetAddress.getByName("127.0.0.1");
+
+        try (DatagramSocket clientSocket = new DatagramSocket()) {
+            clientSocket.setSoTimeout(300);
+
+            // Build a valid request prefix padded to exceed MAX_DATAGRAM_SIZE
+            String validPrefix = DiscoveryConfig.buildRequestPayload();
+            byte[] padding = new byte[DiscoveryConfig.MAX_DATAGRAM_SIZE + 1];
+            byte[] prefixBytes = validPrefix.getBytes(DiscoveryConfig.CHARSET);
+            System.arraycopy(prefixBytes, 0, padding, 0, prefixBytes.length);
+            // Fill the rest with spaces so the JSON prefix remains valid if parsed
+            for (int i = prefixBytes.length; i < padding.length; i++) {
+                padding[i] = (byte) ' ';
+            }
+
+            DatagramPacket oversizedPacket = new DatagramPacket(padding, padding.length, localhost, serverPort);
+            clientSocket.send(oversizedPacket);
+
+            // Server should drop the oversized packet; client should time out
+            byte[] buffer = new byte[DiscoveryConfig.MAX_DATAGRAM_SIZE];
+            DatagramPacket responsePacket = new DatagramPacket(buffer, buffer.length);
+            assertThrows(SocketTimeoutException.class, () -> clientSocket.receive(responsePacket),
+                    "Server should not respond to an oversized discovery datagram");
+        }
+    }
+
+    @Test
+    @DisplayName("DiscoveryServer can be stopped and restarted cleanly")
+    void shouldSupportStopAndRestart() throws IOException {
+        server = new DiscoveryServer(0, 9090, "TestServer");
+        server.start();
+        int firstPort = server.getBoundPort();
+        assertTrue(server.isRunning());
+
+        server.stop();
+        assertFalse(server.isRunning());
+
+        // Restart on a new ephemeral port
+        server.start();
+        assertTrue(server.isRunning());
+        assertTrue(server.getBoundPort() > 0);
+
+        // Verify it still responds to requests after restart
+        int serverPort = server.getBoundPort();
+        InetAddress localhost = InetAddress.getByName("127.0.0.1");
+
+        try (DatagramSocket clientSocket = new DatagramSocket()) {
+            clientSocket.setSoTimeout(2000);
+
+            byte[] requestBytes = DiscoveryConfig.buildRequestPayload().getBytes(DiscoveryConfig.CHARSET);
+            DatagramPacket requestPacket = new DatagramPacket(requestBytes, requestBytes.length, localhost, serverPort);
+            clientSocket.send(requestPacket);
+
+            byte[] buffer = new byte[DiscoveryConfig.MAX_DATAGRAM_SIZE];
+            DatagramPacket responsePacket = new DatagramPacket(buffer, buffer.length);
+            clientSocket.receive(responsePacket);
+
+            String responseJson = new String(
+                    responsePacket.getData(),
+                    responsePacket.getOffset(),
+                    responsePacket.getLength(),
+                    DiscoveryConfig.CHARSET
+            );
+
+            assertTrue(DiscoveryConfig.isValidResponse(responseJson),
+                    "Server should respond correctly after restart");
+        }
+    }
 }
