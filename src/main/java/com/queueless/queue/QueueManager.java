@@ -1,6 +1,8 @@
 package com.queueless.queue;
 
 import com.queueless.model.JoinQueueResult;
+import com.queueless.model.QueueStatus;
+import com.queueless.model.WaitingQueueResult;
 import com.queueless.model.Token;
 import com.queueless.model.TokenStatus;
 import com.queueless.model.TokenInfoResult;
@@ -163,6 +165,31 @@ public final class QueueManager {
         return estimatedWaitingTimeForPosition(info.position());
     }
 
+    /**
+     * Returns count and current token from one service-locked snapshot.
+     * currentToken is null when none is called; waiting tokens are not current
+     * tokens. Staff calling will populate this field in a later feature.
+     */
+    public QueueStatus getQueueStatus(String serviceId) {
+        String id = requireNonBlank(serviceId, "serviceId");
+        ServiceQueue queue = serviceQueue(id);
+        synchronized (queue) {
+            return new QueueStatus(id, queue.waitingTokens.size(), queue.currentToken);
+        }
+    }
+
+    /**
+     * Returns an immutable FIFO snapshot. Count is derived from that same list,
+     * so concurrent joins cannot produce a count/list mismatch.
+     */
+    public WaitingQueueResult getWaitingQueue(String serviceId) {
+        String id = requireNonBlank(serviceId, "serviceId");
+        List<String> numbers = getWaitingTokens(id).stream()
+                .map(Token::tokenNumber)
+                .toList();
+        return new WaitingQueueResult(id, numbers.size(), numbers);
+    }
+
     /** Returns an immutable FIFO snapshot; callers cannot mutate internal queue state. */
     public List<Token> getWaitingTokens(String serviceId) {
         ServiceQueue queue = serviceQueue(requireNonBlank(serviceId, "serviceId"));
@@ -194,6 +221,8 @@ public final class QueueManager {
         private final String prefix;
         private final ArrayDeque<Token> waitingTokens = new ArrayDeque<>();
         private long sequence;
+        // Guarded by this ServiceQueue's monitor; no called token until staff calling is added.
+        private String currentToken;
 
         private ServiceQueue(String prefix) {
             this.prefix = prefix;
