@@ -417,21 +417,31 @@ class NioServerIntegrationTest {
     @Order(18)
     @DisplayName("Server connection count decrements after client disconnects")
     void connectionCountDecrementsOnDisconnect() throws Exception {
+        // Wait for any prior test's closed sockets to be cleaned up by the selector
+        waitForConnectionCount(0, 2_000);
         int beforeConnect = server.getConnectionCount();
 
         NioTestClient client = new NioTestClient("127.0.0.1", TEST_PORT);
         client.ping(); // ensure connection is fully registered
-        Thread.sleep(50);
 
-        int afterConnect = server.getConnectionCount();
-        assertTrue(afterConnect > beforeConnect, "Connection count should increase after connect");
+        waitForConnectionCount(beforeConnect + 1, 2_000);
+        assertEquals(beforeConnect + 1, server.getConnectionCount(),
+                "Connection count should increase after connect");
 
         client.close(); // disconnect
-        Thread.sleep(200); // give selector loop time to process OP_READ → EOF
-
-        int afterDisconnect = server.getConnectionCount();
-        assertEquals(beforeConnect, afterDisconnect,
+        waitForConnectionCount(beforeConnect, 2_000);
+        assertEquals(beforeConnect, server.getConnectionCount(),
                 "Connection count should return to its pre-connect value after disconnect");
+    }
+
+    private static void waitForConnectionCount(int expected, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (server.getConnectionCount() == expected) {
+                return;
+            }
+            Thread.sleep(20);
+        }
     }
 
     @Test
