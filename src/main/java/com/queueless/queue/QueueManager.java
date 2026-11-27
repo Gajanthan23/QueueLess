@@ -77,7 +77,7 @@ public final class QueueManager {
         synchronized (queue) {
             // Calculate before mutation so a failed estimate cannot partially enqueue.
             int position = Math.addExact(queue.waitingTokens.size(), 1);
-            int waitMinutes = Math.multiplyExact(queue.waitingTokens.size(), averageServiceTimeMinutes);
+            int waitMinutes = estimatedWaitingTimeForPosition(position);
             long nextSequence = Math.incrementExact(queue.sequence);
             String number = queue.prefix + String.format(Locale.ROOT, "%03d", nextSequence);
             Token token = new Token(number, name, id, TokenStatus.WAITING);
@@ -121,12 +121,58 @@ public final class QueueManager {
         }
     }
 
+    /**
+     * Returns the waiting token's current one-based position using the existing
+     * validated, service-locked lookup. This is a read-only snapshot, not a stored
+     * position or a second network request.
+     *
+     * @throws IllegalArgumentException for blank input or an unknown token number
+     */
+    public int getQueuePosition(String tokenNumber) {
+        return getTokenInfo(tokenNumber).position();
+    }
+
+    /**
+     * Returns estimated waiting time in integer minutes for a waiting token.
+     * Uses the same calculation as joining: customers ahead times the configured
+     * average service duration. Assumes one counter and no active service.
+     *
+     * @throws IllegalArgumentException for blank input or an unknown token number
+     */
+    public int getEstimatedWaitingTime(String tokenNumber) {
+        return getEstimatedWaitingTime(tokenNumber, null);
+    }
+
+    /**
+     * Returns a waiting-time estimate from one consistent token-info snapshot.
+     * A null serviceId means omitted; a supplied ID must be non-blank, configured,
+     * and match the token's actual service. This operation does not mutate state.
+     *
+     * @throws IllegalArgumentException for an invalid token, service, or service mismatch
+     */
+    public int getEstimatedWaitingTime(String tokenNumber, String serviceId) {
+        TokenInfoResult info = getTokenInfo(tokenNumber);
+        if (serviceId != null) {
+            String id = requireNonBlank(serviceId, "serviceId");
+            serviceQueue(id);
+            if (!info.token().serviceId().equals(id)) {
+                throw new IllegalArgumentException("Token " + info.token().tokenNumber()
+                        + " does not belong to serviceId: " + id);
+            }
+        }
+        return estimatedWaitingTimeForPosition(info.position());
+    }
+
     /** Returns an immutable FIFO snapshot; callers cannot mutate internal queue state. */
     public List<Token> getWaitingTokens(String serviceId) {
         ServiceQueue queue = serviceQueue(requireNonBlank(serviceId, "serviceId"));
         synchronized (queue) {
             return List.copyOf(queue.waitingTokens);
         }
+    }
+
+    private int estimatedWaitingTimeForPosition(int position) {
+        return Math.multiplyExact(position - 1, averageServiceTimeMinutes);
     }
 
     private ServiceQueue serviceQueue(String serviceId) {
