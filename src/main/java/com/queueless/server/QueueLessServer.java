@@ -1,5 +1,7 @@
 package com.queueless.server;
 
+import com.queueless.network.discovery.DiscoveryServer;
+
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -8,10 +10,9 @@ import java.util.logging.Logger;
  *
  * <h2>Startup sequence</h2>
  * <ol>
- *   <li>Starts a <strong>UDP Broadcast discovery responder</strong> on a background daemon thread
- *       so that customer and staff clients can locate this server on the LAN without a
- *       hardcoded IP address.
- *       <br><em>(TODO Umesha – wire {@code DiscoveryServer} here once merged)</em></li>
+ *   <li>Starts the <strong>UDP Broadcast discovery responder</strong> ({@link DiscoveryServer})
+ *       on a background daemon thread so that customer and staff clients can locate this
+ *       server on the LAN without a hardcoded IP address.</li>
  *   <li>Starts the <strong>UDP Multicast announcer</strong> so that token-called notifications
  *       can be broadcast to subscribed customer clients when staff calls a token.
  *       <br><em>(TODO Dehami – wire {@code MulticastManager} here once merged)</em></li>
@@ -22,7 +23,7 @@ import java.util.logging.Logger;
  * <h2>Configuration</h2>
  * <ul>
  *   <li>TCP port: {@value NioServer#DEFAULT_TCP_PORT} (team-agreed default)</li>
- *   <li>UDP discovery port: 9191 (Umesha's module — configure there)</li>
+ *   <li>UDP discovery port: {@value com.queueless.network.discovery.DiscoveryConfig#DEFAULT_DISCOVERY_PORT}</li>
  *   <li>UDP multicast group: 239.1.1.1 port 9292 (Dehami's module — configure there)</li>
  * </ul>
  *
@@ -40,11 +41,14 @@ public class QueueLessServer {
     public static void main(String[] args) {
         LOGGER.info("=== QueueLess Central Server Starting ===");
 
-        // ── TODO (Umesha): Start UDP Broadcast discovery responder ──────────────
-        // Thread discoveryThread = new Thread(new DiscoveryServer(NioServer.DEFAULT_TCP_PORT), "udp-discovery");
-        // discoveryThread.setDaemon(true);
-        // discoveryThread.start();
-        // LOGGER.info("UDP discovery responder started (Umesha's module).");
+        // ── Start UDP Broadcast discovery responder (Umesha's module) ───────────
+        DiscoveryServer discoveryServer = new DiscoveryServer(NioServer.DEFAULT_TCP_PORT, "QueueLessCentralServer");
+        try {
+            discoveryServer.start();
+            LOGGER.info("UDP discovery responder started on port " + discoveryServer.getBoundPort());
+        } catch (Exception e) {
+            LOGGER.log(Level.WARNING, "UDP discovery responder failed to start — automatic discovery disabled", e);
+        }
 
         // ── TODO (Dehami): Start UDP Multicast announcer ────────────────────────
         // try {
@@ -59,7 +63,11 @@ public class QueueLessServer {
 
         // Graceful shutdown on Ctrl+C or JVM exit
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            LOGGER.info("Shutdown signal received — stopping NIO server...");
+            LOGGER.info("Shutdown signal received — stopping servers...");
+            if (discoveryServer.isRunning()) {
+                discoveryServer.stop();
+                LOGGER.info("UDP discovery responder stopped.");
+            }
             server.stop();
         }, "shutdown-hook"));
 
@@ -67,6 +75,9 @@ public class QueueLessServer {
             server.start(); // blocks here
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "NIO server encountered a fatal error", e);
+            if (discoveryServer.isRunning()) {
+                discoveryServer.stop();
+            }
             System.exit(1);
         }
     }
