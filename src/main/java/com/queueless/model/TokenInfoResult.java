@@ -4,15 +4,16 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Immutable GET_TOKEN_INFO snapshot for a waiting token.
- * Position is one-based and reflects the queue when the lookup was performed.
- * Non-waiting status/position semantics will be added with staff lifecycle features.
+ * Immutable GET_TOKEN_INFO snapshot. Waiting positions are one-based and reflect
+ * the queue when the lookup was performed. Tokens no longer waiting have
+ * position zero, with their lifecycle status preserved.
  */
 public record TokenInfoResult(Token token, int position) {
     public TokenInfoResult {
         Objects.requireNonNull(token, "token cannot be null");
-        if (token.status() != TokenStatus.WAITING || position < 1) {
-            throw new IllegalArgumentException("Token info requires a waiting token and positive position");
+        if ((token.status() == TokenStatus.WAITING && position < 1)
+                || (token.status() != TokenStatus.WAITING && position != 0)) {
+            throw new IllegalArgumentException("Waiting tokens require positive positions; other statuses require zero");
         }
     }
 

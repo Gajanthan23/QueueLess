@@ -1,5 +1,6 @@
 package com.queueless.queue;
 
+import com.queueless.model.CallNextTokenResult;
 import com.queueless.model.JoinQueueResult;
 import com.queueless.model.QueueStatus;
 import com.queueless.model.WaitingQueueResult;
@@ -22,8 +23,8 @@ import java.util.concurrent.ConcurrentMap;
  * Each service has its own lock: token allocation, enqueueing and result creation
  * are atomic within that service, while independent services can join concurrently.
  *
- * <p>Supports joining and retrieving waiting-token information. Estimates assume one counter per service
- * and a fixed average service time, with no active service to account for yet.
+ * <p>Supports joining, token calling and queue queries. Waiting-time estimates use
+ * a fixed average duration and do not yet account for active service or parallel counters.
  * Data and sequences last for this manager's lifetime; nothing is persisted.</p>
  */
 public final class QueueManager {
@@ -31,6 +32,8 @@ public final class QueueManager {
     private final int averageServiceTimeMinutes;
     // Publish a token only after its queue entry and sequence are committed.
     private final ConcurrentMap<String, Token> tokensByNumber = new ConcurrentHashMap<>();
+    // Counter IDs are unique across services; putIfAbsent prevents double assignment.
+    private final ConcurrentMap<String, Token> counterAssignments = new ConcurrentHashMap<>();
 
     /**
      * @param servicePrefixes configured service IDs and unique uppercase alphabetic
@@ -92,13 +95,13 @@ public final class QueueManager {
     }
 
     /**
-     * Looks up a waiting token and calculates its current one-based position under
+     * Looks up a token and calculates its current waiting position under
      * the same service lock used by joins. The returned immutable result describes
      * one consistent queue state; serialization and socket writes happen afterwards.
      *
      * <p>The index locates the service in expected O(1) time. Finding the current
-     * position is O(n) within that service's waiting queue. Only waiting-token
-     * lookup is supported until the staff lifecycle features are implemented.</p>
+     * position is O(n) within that service's waiting queue. Tokens no longer
+     * waiting have position zero; their status remains available in the index.</p>
      *
      * @throws IllegalArgumentException for blank input or an unknown token number
      */
@@ -112,6 +115,9 @@ public final class QueueManager {
         ServiceQueue queue = serviceQueue(indexedToken.serviceId());
         synchronized (queue) {
             Token token = tokensByNumber.get(number);
+            if (token.status() != TokenStatus.WAITING) {
+                return new TokenInfoResult(token, 0);
+            }
             int position = 1;
             for (Token waitingToken : queue.waitingTokens) {
                 if (waitingToken.tokenNumber().equals(number)) {
@@ -124,7 +130,7 @@ public final class QueueManager {
     }
 
     /**
-     * Returns the waiting token's current one-based position using the existing
+     * Returns a waiting token's one-based position, or zero if already called, using the existing
      * validated, service-locked lookup. This is a read-only snapshot, not a stored
      * position or a second network request.
      *
@@ -135,9 +141,9 @@ public final class QueueManager {
     }
 
     /**
-     * Returns estimated waiting time in integer minutes for a waiting token.
+     * Returns estimated queue waiting time in integer minutes; called tokens return zero.
      * Uses the same calculation as joining: customers ahead times the configured
-     * average service duration. Assumes one counter and no active service.
+     * average service duration. Active service and parallel counters are not modeled.
      *
      * @throws IllegalArgumentException for blank input or an unknown token number
      */
@@ -146,7 +152,7 @@ public final class QueueManager {
     }
 
     /**
-     * Returns a waiting-time estimate from one consistent token-info snapshot.
+     * Returns a queue waiting-time estimate from one consistent token-info snapshot.
      * A null serviceId means omitted; a supplied ID must be non-blank, configured,
      * and match the token's actual service. This operation does not mutate state.
      *
@@ -166,9 +172,51 @@ public final class QueueManager {
     }
 
     /**
-     * Returns count and current token from one service-locked snapshot.
-     * currentToken is null when none is called; waiting tokens are not current
-     * tokens. Staff calling will populate this field in a later feature.
+     * Atomically calls the FIFO head and assigns it to an available counter.
+     * Counter IDs are non-blank and registered on first assignment. Assignments
+     * remain busy until the later served/skipped features release them.
+     *
+     * <p>The service lock protects dequeue, token status and currentToken updates.
+     * Global putIfAbsent also prevents two services claiming the same counter.
+     * A failed call never removes a waiting token or allocates a token number.</p>
+     *
+     * @throws IllegalArgumentException for invalid IDs or an unknown service
+     * @throws IllegalStateException for an empty queue or an already assigned counter
+     */
+    public CallNextTokenResult callNextToken(String serviceId, String counterId) {
+        String id = requireNonBlank(serviceId, "serviceId");
+        String counter = requireNonBlank(counterId, "counterId");
+        ServiceQueue queue = serviceQueue(id);
+        synchronized (queue) {
+            Token assigned = counterAssignments.get(counter);
+            if (assigned != null) {
+                throw busyCounter(counter, assigned);
+            }
+
+            Token waiting = queue.waitingTokens.peekFirst();
+            if (waiting == null) {
+                throw new IllegalStateException("No waiting tokens for serviceId: " + id);
+            }
+
+            Token called = new Token(waiting.tokenNumber(), waiting.customerName(),
+                    waiting.serviceId(), TokenStatus.CALLED);
+            CallNextTokenResult result = new CallNextTokenResult(called, counter);
+            Token previous = counterAssignments.putIfAbsent(counter, called);
+            if (previous != null) {
+                throw busyCounter(counter, previous);
+            }
+
+            queue.waitingTokens.removeFirst();
+            tokensByNumber.put(called.tokenNumber(), called);
+            queue.currentToken = called.tokenNumber();
+            return result;
+        }
+    }
+
+    /**
+     * Returns count and latest called token from one service-locked snapshot.
+     * currentToken is null before any call. With multiple counters it identifies
+     * the latest call, while individual assignments remain tracked separately.
      */
     public QueueStatus getQueueStatus(String serviceId) {
         String id = requireNonBlank(serviceId, "serviceId");
@@ -199,7 +247,12 @@ public final class QueueManager {
     }
 
     private int estimatedWaitingTimeForPosition(int position) {
-        return Math.multiplyExact(position - 1, averageServiceTimeMinutes);
+        return position == 0 ? 0 : Math.multiplyExact(position - 1, averageServiceTimeMinutes);
+    }
+
+    private IllegalStateException busyCounter(String counterId, Token assigned) {
+        return new IllegalStateException("Counter " + counterId
+                + " is already assigned token: " + assigned.tokenNumber());
     }
 
     private ServiceQueue serviceQueue(String serviceId) {
@@ -221,7 +274,7 @@ public final class QueueManager {
         private final String prefix;
         private final ArrayDeque<Token> waitingTokens = new ArrayDeque<>();
         private long sequence;
-        // Guarded by this ServiceQueue's monitor; no called token until staff calling is added.
+        // Latest called token, guarded by this ServiceQueue's monitor.
         private String currentToken;
 
         private ServiceQueue(String prefix) {
