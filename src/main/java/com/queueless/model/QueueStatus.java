@@ -6,8 +6,8 @@ import java.util.Map;
 
 /**
  * Immutable GET_QUEUE_STATUS snapshot. currentToken is the most recently called
- * token for the service, or null before any call. With multiple counters it is
- * the latest call, not a list of all assignments or the first waiting token.
+ * token that is still active, or null when no active calls remain. With multiple
+ * counters it is the latest active call, not all assignments or the waiting head.
  */
 public record QueueStatus(String serviceId, int waitingCount, String currentToken) {
     public QueueStatus {

@@ -2,6 +2,7 @@ package com.queueless.queue;
 
 import com.queueless.model.CallNextTokenResult;
 import com.queueless.model.JoinQueueResult;
+import com.queueless.model.MarkTokenServedResult;
 import com.queueless.model.QueueStatus;
 import com.queueless.model.WaitingQueueResult;
 import com.queueless.model.Token;
@@ -23,7 +24,7 @@ import java.util.concurrent.ConcurrentMap;
  * Each service has its own lock: token allocation, enqueueing and result creation
  * are atomic within that service, while independent services can join concurrently.
  *
- * <p>Supports joining, token calling and queue queries. Waiting-time estimates use
+ * <p>Supports joining, token calling, service completion and queue queries. Waiting-time estimates use
  * a fixed average duration and do not yet account for active service or parallel counters.
  * Data and sequences last for this manager's lifetime; nothing is persisted.</p>
  */
@@ -106,11 +107,8 @@ public final class QueueManager {
      * @throws IllegalArgumentException for blank input or an unknown token number
      */
     public TokenInfoResult getTokenInfo(String tokenNumber) {
-        String number = requireNonBlank(tokenNumber, "tokenNumber");
-        Token indexedToken = tokensByNumber.get(number);
-        if (indexedToken == null) {
-            throw new IllegalArgumentException("Unknown tokenNumber: " + number);
-        }
+        Token indexedToken = requireToken(tokenNumber);
+        String number = indexedToken.tokenNumber();
 
         ServiceQueue queue = serviceQueue(indexedToken.serviceId());
         synchronized (queue) {
@@ -130,7 +128,7 @@ public final class QueueManager {
     }
 
     /**
-     * Returns a waiting token's one-based position, or zero if already called, using the existing
+     * Returns a waiting token's one-based position, or zero if no longer waiting, using the existing
      * validated, service-locked lookup. This is a read-only snapshot, not a stored
      * position or a second network request.
      *
@@ -141,7 +139,7 @@ public final class QueueManager {
     }
 
     /**
-     * Returns estimated queue waiting time in integer minutes; called tokens return zero.
+     * Returns estimated queue waiting time in minutes; tokens no longer waiting return zero.
      * Uses the same calculation as joining: customers ahead times the configured
      * average service duration. Active service and parallel counters are not modeled.
      *
@@ -174,7 +172,7 @@ public final class QueueManager {
     /**
      * Atomically calls the FIFO head and assigns it to an available counter.
      * Counter IDs are non-blank and registered on first assignment. Assignments
-     * remain busy until the later served/skipped features release them.
+     * remain busy until service completion (or the later skip feature) releases them.
      *
      * <p>The service lock protects dequeue, token status and currentToken updates.
      * Global putIfAbsent also prevents two services claiming the same counter.
@@ -208,21 +206,59 @@ public final class QueueManager {
 
             queue.waitingTokens.removeFirst();
             tokensByNumber.put(called.tokenNumber(), called);
-            queue.currentToken = called.tokenNumber();
+            queue.calledTokens.addLast(called.tokenNumber());
             return result;
         }
     }
 
     /**
-     * Returns count and latest called token from one service-locked snapshot.
-     * currentToken is null before any call. With multiple counters it identifies
-     * the latest call, while individual assignments remain tracked separately.
+     * Completes a CALLED token only at its assigned counter. The service lock
+     * protects status and active-call updates; conditional counter removal
+     * prevents a stale request from releasing a newer assignment.
+     *
+     * <p>Completed tokens remain queryable with position and queue wait zero.
+     * Waiting tokens and FIFO order are unchanged. Repeated completion is rejected.</p>
+     *
+     * @throws IllegalArgumentException for invalid IDs, an unknown token or wrong counter
+     * @throws IllegalStateException if the token is not CALLED
+     */
+    public MarkTokenServedResult markTokenServed(String tokenNumber, String counterId) {
+        String counter = requireNonBlank(counterId, "counterId");
+        Token indexed = requireToken(tokenNumber);
+        String number = indexed.tokenNumber();
+        ServiceQueue queue = serviceQueue(indexed.serviceId());
+        synchronized (queue) {
+            Token token = tokensByNumber.get(number);
+            if (token.status() != TokenStatus.CALLED) {
+                throw new IllegalStateException("Token " + number + " must be CALLED before marking served");
+            }
+
+            Token assigned = counterAssignments.get(counter);
+            if (assigned == null || !assigned.tokenNumber().equals(number)) {
+                throw new IllegalArgumentException("Token " + number + " is not assigned to counterId: " + counter);
+            }
+
+            Token served = new Token(number, token.customerName(), token.serviceId(), TokenStatus.SERVED);
+            MarkTokenServedResult result = new MarkTokenServedResult(served, counter);
+            if (!counterAssignments.remove(counter, assigned)) {
+                throw new IllegalStateException("Counter assignment changed for counterId: " + counter);
+            }
+            tokensByNumber.put(number, served);
+            queue.calledTokens.removeFirstOccurrence(number);
+            return result;
+        }
+    }
+
+    /**
+     * Returns count and latest still-active called token from one service-locked
+     * snapshot. Completed calls are excluded. currentToken is null when no calls
+     * remain active, even if customers are still waiting.
      */
     public QueueStatus getQueueStatus(String serviceId) {
         String id = requireNonBlank(serviceId, "serviceId");
         ServiceQueue queue = serviceQueue(id);
         synchronized (queue) {
-            return new QueueStatus(id, queue.waitingTokens.size(), queue.currentToken);
+            return new QueueStatus(id, queue.waitingTokens.size(), queue.calledTokens.peekLast());
         }
     }
 
@@ -250,6 +286,15 @@ public final class QueueManager {
         return position == 0 ? 0 : Math.multiplyExact(position - 1, averageServiceTimeMinutes);
     }
 
+    private Token requireToken(String tokenNumber) {
+        String number = requireNonBlank(tokenNumber, "tokenNumber");
+        Token token = tokensByNumber.get(number);
+        if (token == null) {
+            throw new IllegalArgumentException("Unknown tokenNumber: " + number);
+        }
+        return token;
+    }
+
     private IllegalStateException busyCounter(String counterId, Token assigned) {
         return new IllegalStateException("Counter " + counterId
                 + " is already assigned token: " + assigned.tokenNumber());
@@ -274,8 +319,8 @@ public final class QueueManager {
         private final String prefix;
         private final ArrayDeque<Token> waitingTokens = new ArrayDeque<>();
         private long sequence;
-        // Latest called token, guarded by this ServiceQueue's monitor.
-        private String currentToken;
+        // Active calls in call order; guarded by this ServiceQueue's monitor.
+        private final ArrayDeque<String> calledTokens = new ArrayDeque<>();
 
         private ServiceQueue(String prefix) {
             this.prefix = prefix;
