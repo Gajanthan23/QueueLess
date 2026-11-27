@@ -3,6 +3,7 @@ package com.queueless.queue;
 import com.queueless.model.CallNextTokenResult;
 import com.queueless.model.JoinQueueResult;
 import com.queueless.model.MarkTokenServedResult;
+import com.queueless.model.SkipTokenResult;
 import com.queueless.model.QueueStatus;
 import com.queueless.model.WaitingQueueResult;
 import com.queueless.model.Token;
@@ -24,7 +25,7 @@ import java.util.concurrent.ConcurrentMap;
  * Each service has its own lock: token allocation, enqueueing and result creation
  * are atomic within that service, while independent services can join concurrently.
  *
- * <p>Supports joining, token calling, service completion and queue queries. Waiting-time estimates use
+ * <p>Supports joining, calling, serving, skipping and queue queries. Waiting-time estimates use
  * a fixed average duration and do not yet account for active service or parallel counters.
  * Data and sequences last for this manager's lifetime; nothing is persisted.</p>
  */
@@ -172,7 +173,7 @@ public final class QueueManager {
     /**
      * Atomically calls the FIFO head and assigns it to an available counter.
      * Counter IDs are non-blank and registered on first assignment. Assignments
-     * remain busy until service completion (or the later skip feature) releases them.
+     * remain busy until service completion or skipping releases them.
      *
      * <p>The service lock protects dequeue, token status and currentToken updates.
      * Global putIfAbsent also prevents two services claiming the same counter.
@@ -249,10 +250,74 @@ public final class QueueManager {
         }
     }
 
+    /** Skips a called token without recording a reason. */
+    public SkipTokenResult skipToken(String tokenNumber, String counterId) {
+        return skipToken(tokenNumber, counterId, null);
+    }
+
+    /**
+     * Marks a CALLED token SKIPPED only at its assigned counter, releases that
+     * counter, and retains the optional reason in immutable in-memory history.
+     * Null/blank reasons are treated as omitted; other reasons are trimmed.
+     *
+     * <p>The same service lock used by completion ensures competing skip/served
+     * requests cannot both succeed. Failed requests do not change history,
+     * assignments or FIFO state. No automatic requeue or next call is performed.</p>
+     *
+     * @throws IllegalArgumentException for invalid IDs, unknown token or wrong counter
+     * @throws IllegalStateException if the token is not CALLED
+     */
+    public SkipTokenResult skipToken(String tokenNumber, String counterId, String reason) {
+        String counter = requireNonBlank(counterId, "counterId");
+        Token indexed = requireToken(tokenNumber);
+        String number = indexed.tokenNumber();
+        ServiceQueue queue = serviceQueue(indexed.serviceId());
+        synchronized (queue) {
+            Token token = tokensByNumber.get(number);
+            if (token.status() != TokenStatus.CALLED) {
+                throw new IllegalStateException("Token " + number + " must be CALLED before skipping");
+            }
+
+            Token assigned = counterAssignments.get(counter);
+            if (assigned == null || !assigned.tokenNumber().equals(number)) {
+                throw new IllegalArgumentException("Token " + number + " is not assigned to counterId: " + counter);
+            }
+
+            Token skipped = new Token(number, token.customerName(), token.serviceId(), TokenStatus.SKIPPED);
+            SkipTokenResult result = new SkipTokenResult(skipped, counter, reason);
+            if (!counterAssignments.remove(counter, assigned)) {
+                throw new IllegalStateException("Counter assignment changed for counterId: " + counter);
+            }
+            tokensByNumber.put(number, skipped);
+            queue.calledTokens.removeFirstOccurrence(number);
+            queue.skipHistory.put(number, result);
+            return result;
+        }
+    }
+
+    /**
+     * Returns retained skip metadata, including the optional reason, for server-side
+     * inspection. This is a local API, not an additional network request type.
+     *
+     * @throws IllegalArgumentException for blank input or an unknown token
+     * @throws IllegalStateException if the token has not been skipped
+     */
+    public SkipTokenResult getSkipDetails(String tokenNumber) {
+        Token token = requireToken(tokenNumber);
+        ServiceQueue queue = serviceQueue(token.serviceId());
+        synchronized (queue) {
+            SkipTokenResult details = queue.skipHistory.get(token.tokenNumber());
+            if (details == null) {
+                throw new IllegalStateException("Token " + token.tokenNumber() + " has not been skipped");
+            }
+            return details;
+        }
+    }
+
     /**
      * Returns count and latest still-active called token from one service-locked
-     * snapshot. Completed calls are excluded. currentToken is null when no calls
-     * remain active, even if customers are still waiting.
+     * snapshot. Served/skipped calls are excluded. currentToken is null when no
+     * calls remain active, even if customers are still waiting.
      */
     public QueueStatus getQueueStatus(String serviceId) {
         String id = requireNonBlank(serviceId, "serviceId");
@@ -321,6 +386,8 @@ public final class QueueManager {
         private long sequence;
         // Active calls in call order; guarded by this ServiceQueue's monitor.
         private final ArrayDeque<String> calledTokens = new ArrayDeque<>();
+        // Immutable skip results, including reasons; guarded by this service monitor.
+        private final Map<String, SkipTokenResult> skipHistory = new HashMap<>();
 
         private ServiceQueue(String prefix) {
             this.prefix = prefix;
