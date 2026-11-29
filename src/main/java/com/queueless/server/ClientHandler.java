@@ -4,7 +4,9 @@ import com.queueless.common.MessageProtocol;
 import com.queueless.common.MessageProtocol.ProtocolException;
 import com.queueless.common.MessageProtocol.Request;
 import com.queueless.common.MessageProtocol.Response;
+import com.queueless.queue.QueueRequestHandler;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
@@ -18,16 +20,16 @@ import java.util.logging.Logger;
  *
  * <p>Because TCP is a byte stream, a single {@link SocketChannel#read(ByteBuffer)} call
  * may deliver a partial JSON frame, multiple frames, or anything in between. This class
- * accumulates raw bytes in an internal {@link StringBuilder} and extracts complete
- * newline-delimited ({@code '\n'}) frames as defined by {@link MessageProtocol#MESSAGE_DELIMITER}.</p>
+ * accumulates raw bytes per connection and extracts complete newline-delimited ({@code '\n'})
+ * UTF-8 frames as defined by {@link MessageProtocol#MESSAGE_DELIMITER}.</p>
  *
  * <p>Once a complete frame is detected, {@link #processFrame(SocketChannel, String)} dispatches
- * the JSON string to {@link RequestHandler}, which routes it to the queue management layer.
- * The resulting {@link Response} is serialised and written back to the same channel.</p>
+ * the JSON string to {@link RequestHandler} (backed by the server's shared
+ * {@link QueueRequestHandler}). The resulting {@link Response} is serialized and written
+ * back to the same channel.</p>
  *
  * <p><strong>Thread safety:</strong> Each {@code ClientHandler} instance is owned exclusively
- * by the single NIO selector thread and is never shared between threads, so no synchronisation
- * is required at this level.</p>
+ * by the single NIO selector thread and is never shared between threads.</p>
  *
  * @author Tharusha – Java NIO Central Server
  */
@@ -35,39 +37,56 @@ public class ClientHandler {
 
     private static final Logger LOGGER = Logger.getLogger(ClientHandler.class.getName());
 
-    /** Maximum number of bytes allowed in the per-client accumulation buffer (64 KiB). */
-    private static final int MAX_BUFFER_BYTES = 65_536;
+    /** Maximum number of bytes allowed in a single accumulated frame (64 KiB). */
+    private static final int MAX_BUFFER_BYTES = MessageProtocol.MAX_FRAME_SIZE_BYTES;
 
     /**
      * Raw byte buffer allocated once per connection and reused across reads.
-     * Sized to hold the largest single NIO read that can reasonably arrive.
      */
     private final ByteBuffer readBuffer = ByteBuffer.allocate(8_192);
 
     /**
-     * Accumulation buffer that holds partial frame bytes between successive
+     * Accumulation buffer that holds raw frame bytes between successive
      * {@link SocketChannel#read} calls until a {@code '\n'} delimiter is found.
+     * Accumulating raw bytes ensures multi-byte UTF-8 characters split across
+     * TCP packets are never corrupted before frame decoding.
      */
-    private final StringBuilder accumulator = new StringBuilder(512);
+    private final ByteArrayOutputStream frameAccumulator = new ByteArrayOutputStream(512);
 
     /** Remote address string, used only for logging. */
     private final String remoteAddress;
 
+    /** Optional server-bound queue request handler; falls back to {@link RequestHandler} shared handler if null. */
+    private final QueueRequestHandler queueRequestHandler;
+
     /**
-     * Constructs a {@code ClientHandler} for the given remote address.
+     * Constructs a {@code ClientHandler} for the given remote address using the default shared
+     * {@link RequestHandler}.
      *
      * @param remoteAddress human-readable remote address string (for logging only)
      */
     public ClientHandler(String remoteAddress) {
+        this(remoteAddress, null);
+    }
+
+    /**
+     * Constructs a {@code ClientHandler} bound to a specific shared {@link QueueRequestHandler}.
+     *
+     * @param remoteAddress       human-readable remote address string (for logging only)
+     * @param queueRequestHandler shared queue request handler for the owning {@link NioServer}
+     */
+    public ClientHandler(String remoteAddress, QueueRequestHandler queueRequestHandler) {
         this.remoteAddress = remoteAddress;
+        this.queueRequestHandler = queueRequestHandler;
     }
 
     /**
      * Reads all currently available bytes from {@code channel}, accumulates them into
-     * the internal buffer, and processes every complete newline-delimited frame found.
+     * the internal byte buffer, and processes every complete newline-delimited frame found.
      *
      * @param channel the readable {@link SocketChannel} from which bytes are read
-     * @return {@code false} if the remote end has closed the connection (EOF); {@code true} otherwise
+     * @return {@code false} if the remote end has closed the connection (EOF) or exceeded the
+     *         maximum frame size; {@code true} otherwise
      * @throws IOException if an I/O error occurs during {@link SocketChannel#read}
      */
     public boolean handleRead(SocketChannel channel) throws IOException {
@@ -84,27 +103,24 @@ public class ClientHandler {
             return true; // Nothing arrived yet — spurious wakeup
         }
 
-        // Flip the buffer so we can drain it into the accumulator
         readBuffer.flip();
-        byte[] raw = new byte[readBuffer.limit()];
-        readBuffer.get(raw);
-        String chunk = new String(raw, StandardCharsets.UTF_8);
-        accumulator.append(chunk);
+        while (readBuffer.hasRemaining()) {
+            byte b = readBuffer.get();
+            if (b == (byte) MessageProtocol.MESSAGE_DELIMITER) {
+                byte[] frameBytes = frameAccumulator.toByteArray();
+                frameAccumulator.reset();
 
-        // Guard against runaway / malicious clients
-        if (accumulator.length() > MAX_BUFFER_BYTES) {
-            LOGGER.warning("[NIO] Buffer overflow from " + remoteAddress + " — closing connection");
-            return false;
-        }
-
-        // Extract and dispatch every complete frame
-        int newlineIdx;
-        while ((newlineIdx = accumulator.indexOf("\n")) >= 0) {
-            String frame = accumulator.substring(0, newlineIdx).trim();
-            accumulator.delete(0, newlineIdx + 1);
-
-            if (!frame.isEmpty()) {
-                processFrame(channel, frame);
+                String frame = new String(frameBytes, StandardCharsets.UTF_8).trim();
+                if (!frame.isEmpty()) {
+                    processFrame(channel, frame);
+                }
+            } else {
+                frameAccumulator.write(b);
+                if (frameAccumulator.size() > MAX_BUFFER_BYTES) {
+                    LOGGER.warning("[NIO] Frame buffer overflow from " + remoteAddress + " — closing connection");
+                    frameAccumulator.reset();
+                    return false;
+                }
             }
         }
 
@@ -112,12 +128,14 @@ public class ClientHandler {
     }
 
     /**
-     * Deserialises a single JSON frame, dispatches it to {@link RequestHandler}, and
+     * Deserializes a single JSON frame, dispatches it to {@link RequestHandler}, and
      * writes the resulting response back to the client channel.
      *
-     * <p>If the frame contains malformed JSON or fails protocol validation a
-     * {@link MessageProtocol.ResponseStatus#ERROR ERROR} response is returned to the client
-     * rather than crashing the selector loop.</p>
+     * <p>Payload validation is performed inside {@link RequestHandler} / {@link QueueRequestHandler}
+     * after envelope deserialization so that any validation error response preserves the client's
+     * original {@code requestId}. If the JSON envelope itself is malformed and cannot be parsed,
+     * an {@code ERROR} response with {@code requestId: "unknown"} is returned without crashing
+     * the selector loop.</p>
      *
      * @param channel the channel to write the response to
      * @param json    a single complete, trimmed JSON request string (without the trailing {@code '\n'})
@@ -127,28 +145,29 @@ public class ClientHandler {
         LOGGER.fine("[NIO] Frame received from " + remoteAddress + ": " + json);
 
         Response response;
+        Request request = null;
         try {
-            Request request = MessageProtocol.deserializeRequest(json);
-            MessageProtocol.validateRequestPayload(request);
-            response = RequestHandler.handle(request);
+            request = MessageProtocol.deserializeRequest(json);
+            response = RequestHandler.handle(request, queueRequestHandler);
         } catch (ProtocolException e) {
             LOGGER.warning("[NIO] Protocol error from " + remoteAddress + ": " + e.getMessage());
-            // We don't have a real requestId here — use "unknown" as the correlation ID
-            response = Response.error("unknown", "Protocol error: " + e.getMessage());
+            String correlationId = request != null ? request.getRequestId() : "unknown";
+            response = Response.error(correlationId, "Protocol error: " + e.getMessage());
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "[NIO] Unexpected error processing frame from " + remoteAddress, e);
-            response = Response.error("unknown", "Internal server error");
+            String correlationId = request != null ? request.getRequestId() : "unknown";
+            response = Response.error(correlationId, "Internal server error");
         }
 
         writeResponse(channel, response);
     }
 
     /**
-     * Serialises {@code response} as a newline-delimited UTF-8 JSON frame and writes
+     * Serializes {@code response} as a newline-delimited UTF-8 JSON frame and writes
      * the entire byte sequence to {@code channel}.
      *
      * @param channel  the channel to write to
-     * @param response the response to serialise and send
+     * @param response the response to serialize and send
      * @throws IOException if the write fails
      */
     private void writeResponse(SocketChannel channel, Response response) throws IOException {
@@ -172,4 +191,3 @@ public class ClientHandler {
         return remoteAddress;
     }
 }
-

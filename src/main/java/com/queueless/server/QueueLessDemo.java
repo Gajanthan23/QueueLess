@@ -3,11 +3,14 @@ package com.queueless.server;
 import com.queueless.client.CustomerClient;
 import com.queueless.client.StaffClient;
 import com.queueless.client.TcpClient;
+import com.queueless.common.MessageProtocol.Request;
+import com.queueless.common.MessageProtocol.RequestType;
 import com.queueless.common.MessageProtocol.Response;
 
 /**
  * Live demonstration runner for QueueLess.
- * Starts the NIO server, then exercises every operation as a customer and staff member.
+ * Starts the NIO server backed by the real {@link com.queueless.queue.QueueManager},
+ * then exercises every operation as a customer and staff member.
  */
 public class QueueLessDemo {
 
@@ -39,7 +42,7 @@ public class QueueLessDemo {
             System.out.println("  ✔  Connected to server");
             System.out.println();
 
-            // Join queue
+            // Join queue (Customer 1)
             Response join = customer.joinQueue("Tharusha", "REGISTRATION");
             String token = join.getPayloadString("tokenNumber");
             System.out.println("  ► joinQueue(\"Tharusha\", \"REGISTRATION\")");
@@ -47,6 +50,16 @@ public class QueueLessDemo {
             System.out.println("    Token   : " + token);
             System.out.println("    Position: " + join.getPayloadInt("position"));
             System.out.println("    Est.Wait: " + join.getPayloadInt("estimatedWaitingTime") + " min");
+            System.out.println();
+
+            // Join queue (Customer 2, to demonstrate skip later)
+            Response join2 = customer.joinQueue("Madhushan", "REGISTRATION");
+            String token2 = join2.getPayloadString("tokenNumber");
+            System.out.println("  ► joinQueue(\"Madhushan\", \"REGISTRATION\")");
+            System.out.println("    Status  : " + join2.getStatus());
+            System.out.println("    Token   : " + token2);
+            System.out.println("    Position: " + join2.getPayloadInt("position"));
+            System.out.println("    Est.Wait: " + join2.getPayloadInt("estimatedWaitingTime") + " min");
             System.out.println();
 
             // Token info
@@ -58,15 +71,15 @@ public class QueueLessDemo {
             System.out.println();
 
             // Queue position
-            Response pos = customer.requestQueuePosition(token);
-            System.out.println("  ► requestQueuePosition(\"" + token + "\")");
+            Response pos = customer.requestQueuePosition(token2);
+            System.out.println("  ► requestQueuePosition(\"" + token2 + "\")");
             System.out.println("    Status  : " + pos.getStatus());
             System.out.println("    Position: " + pos.getPayloadInt("position"));
             System.out.println();
 
             // Estimated wait time
-            Response wait = customer.requestEstimatedWaitingTime(token);
-            System.out.println("  ► requestEstimatedWaitingTime(\"" + token + "\")");
+            Response wait = customer.requestEstimatedWaitingTime(token2);
+            System.out.println("  ► requestEstimatedWaitingTime(\"" + token2 + "\")");
             System.out.println("    Status  : " + wait.getStatus());
             System.out.println("    Est.Wait: " + wait.getPayloadInt("estimatedWaitingTime") + " min");
             System.out.println();
@@ -96,7 +109,7 @@ public class QueueLessDemo {
             System.out.println("    WaitingTokens: " + waiting.getPayload().get("waitingTokens"));
             System.out.println();
 
-            // Call next token
+            // Call next token (A001)
             Response called = staff.callNextToken("REGISTRATION", "COUNTER-1");
             String calledToken = called.getPayloadString("calledToken");
             System.out.println("  ► callNextToken(\"REGISTRATION\", \"COUNTER-1\")");
@@ -105,16 +118,18 @@ public class QueueLessDemo {
             System.out.println("    Counter    : " + called.getPayloadString("counterId"));
             System.out.println();
 
-            // Mark as served
+            // Mark A001 as served
             Response served = staff.markTokenServed(calledToken, "COUNTER-1");
             System.out.println("  ► markTokenServed(\"" + calledToken + "\", \"COUNTER-1\")");
             System.out.println("    Status     : " + served.getStatus());
             System.out.println("    TokenStatus: " + served.getPayloadString("tokenStatus"));
             System.out.println();
 
-            // Skip a token
-            Response skipped = staff.skipToken("A002", "COUNTER-1", "Customer absent");
-            System.out.println("  ► skipToken(\"A002\", \"COUNTER-1\", \"Customer absent\")");
+            // Call next token (A002) and skip it
+            Response calledSecond = staff.callNextToken("REGISTRATION", "COUNTER-1");
+            String secondToken = calledSecond.getPayloadString("calledToken");
+            Response skipped = staff.skipToken(secondToken, "COUNTER-1", "Customer absent");
+            System.out.println("  ► skipToken(\"" + secondToken + "\", \"COUNTER-1\", \"Customer absent\")");
             System.out.println("    Status     : " + skipped.getStatus());
             System.out.println("    TokenStatus: " + skipped.getPayloadString("tokenStatus"));
             System.out.println();
@@ -124,31 +139,12 @@ public class QueueLessDemo {
         section("PING / CONNECTIVITY CHECK");
         try (TcpClient raw = new TcpClient("127.0.0.1", DEMO_PORT)) {
             raw.connect();
-            Response pong = raw.sendRequest(
-                new com.queueless.common.MessageProtocol.Request(
-                    com.queueless.common.MessageProtocol.RequestType.PING, null));
+            Response pong = raw.sendRequest(new Request(RequestType.PING, null));
             System.out.println("  ► PING");
             System.out.println("    Status : " + pong.getStatus());
             System.out.println("    Message: " + pong.getMessage());
             System.out.println();
         }
-
-        // ── 5. Error handling demo ───────────────────────────────────────
-        section("ERROR HANDLING — missing payload field");
-        try (TcpClient raw = new TcpClient("127.0.0.1", DEMO_PORT)) {
-            raw.connect();
-            // Manually craft a JOIN_QUEUE with no serviceId (bypass client validation)
-            java.util.Map<String, Object> badPayload = new java.util.LinkedHashMap<>();
-            badPayload.put("customerName", "Bad Request");
-            // serviceId deliberately omitted
-
-            // Send raw JSON without client-side validation
-            java.io.OutputStream out = raw.getClass()
-                    .getDeclaredField("outputStream") != null ? null : null;
-            // Use raw socket for this demo
-        }
-        System.out.println("  (Error path demonstrated in NioServerIntegrationTest)");
-        System.out.println();
 
         // ── Done ─────────────────────────────────────────────────────────
         server.stop();
@@ -169,4 +165,3 @@ public class QueueLessDemo {
         System.out.println(SEP);
     }
 }
-
