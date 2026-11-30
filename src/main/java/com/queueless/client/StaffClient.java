@@ -4,15 +4,18 @@ import com.queueless.client.TcpClient.TcpClientException;
 import com.queueless.common.MessageProtocol.Request;
 import com.queueless.common.MessageProtocol.RequestType;
 import com.queueless.common.MessageProtocol.Response;
+import com.queueless.network.discovery.DiscoveryClient;
+import com.queueless.network.discovery.DiscoveryResult;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Entry point and high-level TCP client API for the QueueLess Staff Client application.
  * <p>
- * Enables service counter staff to connect to the central server, inspect waiting queues,
+ * Enables service counter staff to discover or connect to the central server, inspect waiting queues,
  * call the next customer token, mark tokens as served, skip absent tokens, and query queue status.
  * </p>
  */
@@ -57,6 +60,86 @@ public class StaffClient implements AutoCloseable {
      */
     public StaffClient(TcpClient tcpClient) {
         this.tcpClient = Objects.requireNonNull(tcpClient, "tcpClient cannot be null");
+    }
+
+    /**
+     * Creates an unconnected {@code StaffClient} from a resolved {@link DiscoveryResult}.
+     *
+     * @param discoveryResult discovered or fallback server endpoint
+     * @return new {@code StaffClient} configured with the discovered host and TCP port
+     */
+    public static StaffClient fromDiscoveryResult(DiscoveryResult discoveryResult) {
+        Objects.requireNonNull(discoveryResult, "discoveryResult cannot be null");
+        return new StaffClient(discoveryResult.getHost(), discoveryResult.getTcpPort());
+    }
+
+    /**
+     * Discovers an active QueueLess server on the local network using a default
+     * {@link DiscoveryClient} and establishes a TCP connection.
+     *
+     * @return connected {@code StaffClient}
+     * @throws TcpClientException if discovery times out or the TCP connection fails
+     */
+    public static StaffClient discoverAndConnect() {
+        return discoverAndConnect(new DiscoveryClient());
+    }
+
+    /**
+     * Discovers an active QueueLess server using the supplied {@link DiscoveryClient}
+     * and establishes a TCP connection without hardcoding any server IP address.
+     *
+     * @param discoveryClient configured UDP discovery client
+     * @return connected {@code StaffClient}
+     * @throws TcpClientException if discovery times out or the TCP connection fails
+     */
+    public static StaffClient discoverAndConnect(DiscoveryClient discoveryClient) {
+        Objects.requireNonNull(discoveryClient, "discoveryClient cannot be null");
+        Optional<DiscoveryResult> resultOpt = discoveryClient.discoverServer();
+        if (resultOpt.isEmpty()) {
+            throw new TcpClientException(
+                    "UDP broadcast discovery timed out after " + discoveryClient.getTotalTimeoutMs()
+                            + " ms: no active QueueLess server found on the local network");
+        }
+        StaffClient client = fromDiscoveryResult(resultOpt.get());
+        client.connect();
+        return client;
+    }
+
+    /**
+     * Attempts UDP broadcast server discovery using a default {@link DiscoveryClient},
+     * falling back to the caller-supplied manual host and TCP port if discovery times out,
+     * and establishes a TCP connection.
+     *
+     * @param fallbackHost manual fallback server hostname or IP address
+     * @param fallbackPort manual fallback server TCP port
+     * @return connected {@code StaffClient}
+     * @throws TcpClientException if the TCP connection fails
+     */
+    public static StaffClient discoverAndConnectWithFallback(String fallbackHost, int fallbackPort) {
+        return discoverAndConnectWithFallback(new DiscoveryClient(), fallbackHost, fallbackPort);
+    }
+
+    /**
+     * Attempts UDP broadcast server discovery using the supplied {@link DiscoveryClient},
+     * falling back to the caller-supplied manual host and TCP port if discovery times out,
+     * and establishes a TCP connection.
+     *
+     * @param discoveryClient configured UDP discovery client
+     * @param fallbackHost    manual fallback server hostname or IP address
+     * @param fallbackPort    manual fallback server TCP port
+     * @return connected {@code StaffClient}
+     * @throws TcpClientException if the TCP connection fails
+     */
+    public static StaffClient discoverAndConnectWithFallback(
+            DiscoveryClient discoveryClient,
+            String fallbackHost,
+            int fallbackPort
+    ) {
+        Objects.requireNonNull(discoveryClient, "discoveryClient cannot be null");
+        DiscoveryResult endpoint = discoveryClient.discoverWithFallback(fallbackHost, fallbackPort);
+        StaffClient client = fromDiscoveryResult(endpoint);
+        client.connect();
+        return client;
     }
 
     /**

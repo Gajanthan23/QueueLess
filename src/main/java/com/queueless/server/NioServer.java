@@ -102,15 +102,20 @@ public class NioServer {
     }
 
     /**
-     * Opens the {@link ServerSocketChannel}, registers it with a new {@link Selector}, and
-     * enters the blocking selector event loop.
+     * Opens the {@link Selector} and binds the non-blocking {@link ServerSocketChannel}
+     * to the configured TCP port without entering the event loop yet.
      *
-     * <p>This method blocks until {@link #stop()} is called from another thread or an
-     * unrecoverable I/O error occurs.</p>
+     * <p>Calling {@link #bind()} before {@link #start()} allows {@link QueueLessServer}
+     * to inspect {@link #getBoundPort()} and pass the actual bound TCP port to
+     * {@link com.queueless.network.discovery.DiscoveryServer}.</p>
      *
-     * @throws IOException if the server channel or selector cannot be opened
+     * @return the actual bound local TCP port
+     * @throws IOException if the selector or server channel cannot be opened or bound
      */
-    public void start() throws IOException {
+    public synchronized int bind() throws IOException {
+        if (serverChannel != null && serverChannel.isOpen() && serverChannel.socket().isBound()) {
+            return serverChannel.socket().getLocalPort();
+        }
         selector      = Selector.open();
         serverChannel = ServerSocketChannel.open();
 
@@ -120,9 +125,22 @@ public class NioServer {
 
         // Register to receive OP_ACCEPT events
         serverChannel.register(selector, SelectionKey.OP_ACCEPT);
+        return serverChannel.socket().getLocalPort();
+    }
 
+    /**
+     * Opens the {@link ServerSocketChannel} (if not already bound via {@link #bind()}),
+     * registers it with the {@link Selector}, and enters the blocking selector event loop.
+     *
+     * <p>This method blocks until {@link #stop()} is called from another thread or an
+     * unrecoverable I/O error occurs.</p>
+     *
+     * @throws IOException if the server channel or selector cannot be opened
+     */
+    public void start() throws IOException {
+        int actualBoundPort = bind();
         running = true;
-        LOGGER.info("[NIO Server] QueueLess NIO server started — listening on port " + port);
+        LOGGER.info("[NIO Server] QueueLess NIO server started — listening on port " + actualBoundPort);
 
         runEventLoop();
     }
@@ -281,6 +299,19 @@ public class NioServer {
     }
 
     public int getPort() {
+        return port;
+    }
+
+    /**
+     * Returns the actual TCP port bound by the underlying {@link ServerSocketChannel},
+     * or the configured port if the channel has not been bound yet.
+     *
+     * @return actual bound TCP port
+     */
+    public int getBoundPort() {
+        if (serverChannel != null && serverChannel.isOpen() && serverChannel.socket().isBound()) {
+            return serverChannel.socket().getLocalPort();
+        }
         return port;
     }
 
