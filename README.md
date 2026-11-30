@@ -4,44 +4,42 @@
 
 ## Project Overview
 
-Traditional physical queues in service centers, banks, clinics, and public offices often lead to crowded waiting areas, long waiting times, uncertainty about service progress, and poor customer experience. Customers must physically stand in line or remain in a waiting room without accurate visibility into their queue position or estimated wait time.
+Traditional physical queues in service centers, banks, clinics, and university offices often lead to crowded waiting areas, long waiting times, uncertainty about service progress, and poor customer experience. Customers must physically stand in line or remain in a waiting room without accurate visibility into their queue position or estimated wait time.
 
-**QueueLess** addresses this problem by providing a **Smart Virtual Queue Management System** built with Java Network Programming and Java NIO. Customers can join service queues remotely, obtain virtual tokens, monitor their live queue positions and estimated waiting times, and receive real-time announcements when their tokens are called by service staff.
+**QueueLess** solves this problem by providing a **Smart Virtual Queue Management System** built with **Java 21 Network Programming, Java NIO, UDP Broadcast Discovery, UDP Multicast Announcements, and a modern Java Swing + FlatLaf Desktop Frontend**. Customers can discover the server on the LAN, join service queues remotely, obtain virtual tokens, monitor their live queue positions and estimated waiting times, and receive real-time multicast announcements when their tokens are called by service staff.
 
 ---
 
 ## Main Modules
 
-1. **Customer Application (`CustomerClient`)**
-   - Allows customers to discover the queue server, request virtual tokens for specific services, view their current queue position and estimated waiting time, and listen for real-time token call announcements.
-2. **Staff Application (`StaffClient`)**
-   - Enables service counter staff to connect to the central server, view active queues, call the next customer token, update service status, and trigger real-time queue announcements.
-3. **Central Server Application (`QueueLessServer`)**
-   - Coordinates all queue state, token generation, waiting time estimation, client sessions, discovery responses, and multicast announcements across connected customer and staff clients.
+1. **Central Server Application (`QueueLessServer` / `NioServer`)**
+   - Coordinates all thread-safe queue state (`QueueManager` & `QueueRequestHandler`), token generation (`REGISTRATION -> A`, `CASHIER -> B`, `ADVISORY -> C`), waiting time estimation, non-blocking Java NIO client sessions (TCP port `9090`), UDP Broadcast discovery responses (UDP port `8888`), and UDP Multicast announcements (`230.0.0.1:8889`).
+2. **Customer Desktop Application (`CustomerApplication` / `CustomerClient`)**
+   - Blue-and-white FlatLaf Swing desktop portal featuring a 6-screen workflow:
+     1. **Welcome & Server Connection Screen:** One-click UDP Broadcast auto-discovery or manual host/port connection.
+     2. **Service Selection Screen:** Interactive dashboard cards for `REGISTRATION`, `CASHIER`, and `ADVISORY`.
+     3. **Customer Details Screen:** Validated customer name entry.
+     4. **Join Queue Screen:** Live service queue load preview and virtual token request submission.
+     5. **Token Confirmation Screen:** Hero `TokenCard` displaying the issued token number, initial FIFO position, and estimated waiting time.
+     6. **Live Queue Tracking Screen:** Real-time UDP Multicast token call announcement banner, live position and wait-time `StatusCard`s, and manual refresh.
+3. **Staff Counter Desktop Application (`StaffApplication` / `StaffClient`)**
+   - Blue-and-white FlatLaf Swing staff console featuring:
+     1. **Staff Connection Screen:** Auto-discovery via `DiscoveryClient` or manual host/port connection.
+     2. **Staff Counter Dashboard:**
+        - **Counter Selection Section:** Service queue selector (`REGISTRATION`, `CASHIER`, `ADVISORY`) and Counter ID selector (`COUNTER-1`..`COUNTER-4` or custom ID).
+        - **Waiting Queue Table:** Live FIFO `JTable` of waiting tokens and service summary cards.
+        - **Token Operation Controls:** `Call Next Token`, `Mark Token as Served`, `Skip Called Token` (with optional skip reason), and an active counter `TokenCard`.
 
 ---
 
-## Networking Technologies
+## Networking Technologies & Port Matrix
 
-QueueLess leverages core Java networking capabilities to support different communication patterns:
-
-- **TCP (Transmission Control Protocol):** Provides reliable, ordered, connection-oriented communication between clients (Customer and Staff applications) and the central server for critical operations such as token requests, status queries, and counter actions.
-- **Java NIO (Non-blocking I/O):** Uses `Selector`, `ServerSocketChannel`, and `SocketChannel` to efficiently manage multiple concurrent TCP client connections without dedicating a blocking thread to every connected client.
-- **UDP Broadcast:** Enables automatic server discovery on the local network so Customer and Staff clients can locate the active `QueueLessServer` IP address and port without manual configuration.
-- **UDP Multicast:** Broadcasts real-time queue updates and token call announcements simultaneously to all subscribed customer displays and client applications with minimal network overhead.
-- **Multithreading:** Supports concurrent request processing, background discovery listeners, announcement broadcasters, and responsive client-server operations.
-
----
-
-## Planned Features
-
-- **Virtual Token Generation:** Unique, sequential token assignment per service category.
-- **Queue Position Tracking:** Real-time tracking of each customer's position in line.
-- **Estimated Waiting Time:** Dynamic calculation of expected wait time based on queue length and service rate.
-- **Staff Token Management:** Controls for calling the next token, recalling tokens, and completing service.
-- **Real-Time Announcements:** Instant notification to waiting clients via UDP Multicast when a token is called.
-- **Multiple Concurrent Clients:** Scalable handling of simultaneous Customer and Staff connections via Java NIO.
-- **Automatic Server Discovery:** Zero-configuration local server lookup using UDP Broadcast.
+| Subsystem | Technology | Address / Port | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Client-Server Messaging** | TCP Sockets & Java NIO (`Selector`, `ServerSocketChannel`, `SocketChannel`) | TCP Port `9090` | Reliable newline-delimited UTF-8 JSON request/response communication |
+| **Automatic Server Discovery** | UDP Broadcast & Unicast (`DatagramSocket`) | UDP Port `8888` (`255.255.255.255`) | Zero-configuration local server IP and actual bound TCP port lookup |
+| **Live Queue Announcements** | UDP Multicast (`MulticastSocket`) | Group `230.0.0.1`, UDP Port `8889` | Real-time one-to-many `TOKEN_CALLED` and `COUNTER_ASSIGNED` broadcasts |
+| **Concurrency & GUI** | Multithreading, Per-Service Locks & `SwingWorker` | In-Memory JVM & Swing EDT | Thread-safe queue mutations and non-blocking desktop GUI responsiveness |
 
 ---
 
@@ -49,11 +47,39 @@ QueueLess leverages core Java networking capabilities to support different commu
 
 - **Language:** Java 21
 - **Build Tool:** Apache Maven
-- **Core Networking:** Java NIO (`java.nio.channels`), TCP Sockets (`java.net`), UDP Broadcast & UDP Multicast (`DatagramSocket`, `MulticastSocket`, `DatagramChannel`)
-- **Concurrency:** Java Multithreading (`java.util.concurrent`)
-- **User Interface:** Java Swing (planned for future GUI implementation)
-- **Version Control:** Git & GitHub
-- **IDE:** IntelliJ IDEA / Antigravity
+- **Core Networking:** Java NIO (`java.nio.channels`), TCP Sockets (`java.net.Socket`), UDP Broadcast & UDP Multicast (`DatagramSocket`, `MulticastSocket`)
+- **Desktop Frontend:** Java Swing + FlatLaf (`com.formdev:flatlaf:3.5.4`)
+- **Testing:** JUnit Jupiter 5 (`5.10.2`) & Maven Surefire (`3.2.5`)
+- **CI/CD:** GitHub Actions (`QueueLess CI` on Ubuntu with Temurin JDK 21)
+
+---
+
+## How to Build, Test, and Run
+
+### 1. Run Full Build & Test Suite
+```powershell
+mvn clean verify
+```
+
+### 2. Start the Central Server
+```powershell
+mvn exec:java -Dexec.mainClass="com.queueless.server.QueueLessServer"
+```
+
+### 3. Run the Customer Desktop Application (Swing GUI)
+```powershell
+mvn exec:java -Dexec.mainClass="com.queueless.ui.CustomerApplication"
+```
+
+### 4. Run the Staff Counter Desktop Application (Swing GUI)
+```powershell
+mvn exec:java -Dexec.mainClass="com.queueless.ui.StaffApplication"
+```
+
+### 5. Run the Console Live Demo
+```powershell
+mvn exec:java -Dexec.mainClass="com.queueless.server.QueueLessDemo"
+```
 
 ---
 
@@ -61,45 +87,36 @@ QueueLess leverages core Java networking capabilities to support different commu
 
 ```text
 QueueLess/
-│
 ├── src/
 │   ├── main/
-│   │   ├── java/
-│   │   │   └── com/
-│   │   │       └── queueless/
-│   │   │           ├── server/     # Central server entry point and server-side orchestration
-│   │   │           ├── client/     # Customer and Staff client entry points and client handlers
-│   │   │           ├── network/    # TCP NIO channels, UDP broadcast discovery, and UDP multicast components
-│   │   │           ├── queue/      # Queue management algorithms, token generation, and wait-time logic
-│   │   │           ├── model/      # Domain models (Token, Customer, ServiceCounter, QueueStatus)
-│   │   │           ├── ui/         # Future Java Swing graphical user interfaces for clients and displays
-│   │   │           └── common/     # Shared protocol constants, message formats, and utility classes
-│   │   │
-│   │   └── resources/              # Configuration files and static application resources
-│   │
+│   │   ├── java/com/queueless/
+│   │   │   ├── server/                 # QueueLessServer, NioServer, ClientHandler, RequestHandler, QueueLessDemo
+│   │   │   ├── client/                 # TcpClient, CustomerClient, StaffClient
+│   │   │   ├── common/                 # MessageProtocol (UTF-8 JSON & newline FrameReader)
+│   │   │   ├── queue/                  # QueueManager, QueueRequestHandler
+│   │   │   ├── model/                  # Token, TokenStatus, QueueStatus, and operation result records
+│   │   │   ├── network/
+│   │   │   │   ├── discovery/          # DiscoveryConfig, DiscoveryResult, DiscoveryServer, DiscoveryClient
+│   │   │   │   └── multicast/          # MulticastConfig, AnnouncementMessage, MulticastManager, MulticastListener
+│   │   │   └── ui/                     # CustomerApplication, StaffApplication
+│   │   │       ├── components/         # UiTheme, HeaderPanel, NavigationPanel, TokenCard, StatusCard, CustomButton, LoadingPanel, ConnectionStatusPanel
+│   │   │       ├── customer/           # WelcomeConnectionPanel, ServiceSelectionPanel, CustomerDetailsPanel, JoinQueuePanel, TokenConfirmationPanel, LiveQueueTrackingPanel
+│   │   │       └── staff/              # StaffConnectionPanel, StaffDashboardPanel, WaitingQueueTablePanel, CounterSelectionPanel, TokenOperationControlsPanel
+│   │   └── resources/
+│   │       ├── images/
+│   │       └── icons/
 │   └── test/
-│       └── java/
-│           └── com/
-│               └── queueless/
-│                   ├── server/     # Server component unit and integration tests
-│                   ├── queue/      # Queue logic and token management tests
-│                   └── network/    # Network protocol and channel handling tests
-│
+│       └── java/com/queueless/         # 33 JUnit 5 unit & integration test classes (212 tests)
 ├── docs/
-│   ├── architecture/               # System architecture and protocol specifications
-│   ├── diagrams/                   # Network topology, sequence, and class diagrams
-│   └── testing/                    # Test plans and verification documentation
-│
+│   ├── architecture/                   # Protocol, TCP client, UDP discovery, UDP multicast, and Swing UI guides
+│   ├── coordination/                   # Team integration requirements
+│   └── project-completion-audit.md     # Full project audit & completion report
 ├── README.md
-├── pom.xml
-├── .gitignore
-└── .gitattributes
+└── pom.xml
 ```
 
 ---
 
 ## Development Status
 
-**Current Status:** `Initial Setup Stage`
-
-The repository structure, Maven build configuration (Java 21), and foundational entry-point classes have been initialized. Networking protocols, Java NIO selectors, queue management logic, and graphical user interfaces will be implemented incrementally in upcoming development phases.
+**Current Status:** `Complete (All Networking, Queue Management, and Swing GUI Modules Integrated & Verified)`
