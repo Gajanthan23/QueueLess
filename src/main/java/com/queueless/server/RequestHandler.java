@@ -3,6 +3,7 @@ package com.queueless.server;
 import com.queueless.common.MessageProtocol.Request;
 import com.queueless.common.MessageProtocol.RequestType;
 import com.queueless.common.MessageProtocol.Response;
+import com.queueless.network.multicast.MulticastManager;
 import com.queueless.queue.QueueManager;
 import com.queueless.queue.QueueRequestHandler;
 
@@ -20,13 +21,15 @@ import java.util.logging.Logger;
  * configured using {@link #DEFAULT_SERVICE_PREFIXES} and {@link #DEFAULT_AVERAGE_SERVICE_TIME_MINUTES}
  * unless a custom {@link QueueManager} is explicitly configured on server startup.</p>
  *
- * <h2>Multicast Hook</h2>
- * <p>When a {@link RequestType#CALL_NEXT_TOKEN} request succeeds, the hook in
- * {@link #handle(Request, QueueRequestHandler)} marks where Dehami's UDP multicast publisher
- * will broadcast the called token notification. Failed queue operations never trigger announcements.</p>
+ * <h2>Multicast Integration</h2>
+ * <p>When a {@link RequestType#CALL_NEXT_TOKEN} request succeeds, the active
+ * {@link MulticastManager} broadcasts a {@code TOKEN_CALLED} announcement to the configured
+ * UDP multicast group ({@code 230.0.0.1:8889}). Failed queue operations never trigger
+ * multicast announcements.</p>
  *
  * @author Tharusha – Java NIO Central Server
  * @author Madhushan – Queue Management Integration
+ * @author Dehami – UDP Multicast Announcements Integration
  */
 public final class RequestHandler {
 
@@ -49,6 +52,7 @@ public final class RequestHandler {
     private static volatile QueueManager sharedQueueManager = createDefaultQueueManager();
     private static volatile QueueRequestHandler sharedQueueRequestHandler =
             new QueueRequestHandler(sharedQueueManager);
+    private static volatile MulticastManager sharedMulticastManager = MulticastManager.getInstance();
 
     private RequestHandler() {
         // Utility class — not instantiated
@@ -74,6 +78,25 @@ public final class RequestHandler {
         Objects.requireNonNull(queueManager, "queueManager cannot be null");
         sharedQueueManager = queueManager;
         sharedQueueRequestHandler = new QueueRequestHandler(queueManager);
+    }
+
+    /**
+     * Configures the {@link MulticastManager} used to publish real-time announcements
+     * when {@link RequestType#CALL_NEXT_TOKEN} succeeds.
+     *
+     * @param multicastManager multicast publisher instance (or {@code null} to disable)
+     */
+    public static synchronized void setMulticastManager(MulticastManager multicastManager) {
+        sharedMulticastManager = multicastManager;
+    }
+
+    /**
+     * Returns the configured {@link MulticastManager}.
+     *
+     * @return active multicast manager
+     */
+    public static MulticastManager getMulticastManager() {
+        return sharedMulticastManager;
     }
 
     /**
@@ -141,8 +164,10 @@ public final class RequestHandler {
                 LOGGER.info("[RequestHandler] CALL_NEXT_TOKEN succeeded — token="
                         + calledToken + ", service=" + serviceId + ", counter=" + counterId);
 
-                // ── DEHAMI HOOK: uncomment and wire when multicast module is merged ──
-                // MulticastManager.getInstance().announce(calledToken, serviceId, counterId);
+                MulticastManager publisher = sharedMulticastManager;
+                if (publisher != null && publisher.isRunning()) {
+                    publisher.announce(calledToken, serviceId, counterId);
+                }
             }
 
             return response;
