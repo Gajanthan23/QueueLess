@@ -98,9 +98,16 @@ public class QueueLessServer implements AutoCloseable {
             }
             started = true;
 
-            // 1. Initialize and bind NioServer first so we advertise its actual bound TCP port
-            nioServer = new NioServer(configuredTcpPort);
-            int actualBoundTcpPort = nioServer.bind();
+            // 1. Initialize and bind NioServer first so we advertise its actual bound TCP port.
+            //    If binding fails (e.g. port already in use) release everything so start() can be retried.
+            int actualBoundTcpPort;
+            try {
+                nioServer = new NioServer(configuredTcpPort);
+                actualBoundTcpPort = nioServer.bind();
+            } catch (IOException | RuntimeException e) {
+                stop();
+                throw e;
+            }
 
             // 2. Start single UDP Broadcast discovery responder (avoid duplicate responders)
             if (discoveryServer == null || !discoveryServer.isRunning()) {
